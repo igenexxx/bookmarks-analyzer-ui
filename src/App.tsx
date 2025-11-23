@@ -38,7 +38,8 @@ import {
   CheckCircle2,
   AlertCircle,
   HelpCircle,
-  Loader2
+  Loader2,
+  Folder
 } from 'lucide-react';
 import { useAvailability } from './hooks/useAvailability';
 
@@ -70,6 +71,7 @@ interface Bookmark {
   tld: string;
   hour: number; // 0-23
   dayOfWeek: number; // 0-6 (Sun-Sat)
+  path: string[];
 }
 
 type Tab = 'timeline' | 'hosts' | 'infographics';
@@ -102,7 +104,7 @@ const getDomainInfo = (url: string) => {
   }
 };
 
-const createBookmarkObj = (name: string, url: string, timestamp: number): Bookmark | null => {
+const createBookmarkObj = (name: string, url: string, timestamp: number, path: string[] = []): Bookmark | null => {
   if (!url || isNaN(timestamp)) return null;
   
   const date = new Date(timestamp);
@@ -121,7 +123,8 @@ const createBookmarkObj = (name: string, url: string, timestamp: number): Bookma
     host: domain,
     tld: tld,
     hour: date.getHours(),
-    dayOfWeek: date.getDay()
+    dayOfWeek: date.getDay(),
+    path: path
   };
 };
 
@@ -211,6 +214,17 @@ const BookmarkItem = ({ item, minimal = false }: { item: Bookmark, minimal?: boo
           </div>
         )}
         <div className="flex-1 min-w-0">
+          {item.path.length > 0 && !minimal && (
+            <div className="flex items-center gap-1 text-[10px] text-slate-400 mb-1 flex-wrap">
+              <Folder className="w-3 h-3" />
+              {item.path.map((folder, i) => (
+                <span key={i} className="flex items-center">
+                  <span className="hover:text-slate-600 transition-colors">{folder}</span>
+                  {i < item.path.length - 1 && <span className="mx-1">/</span>}
+                </span>
+              ))}
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <h4 className={`font-medium text-slate-800 truncate group-hover:text-indigo-600 transition-colors ${minimal ? 'text-xs' : 'text-sm'}`}>
               {item.name || (isBookmarklet ? 'Скрипт' : item.url)}
@@ -370,16 +384,48 @@ export default function TimelineApp() {
   const parseCSV = (csvText: string): Bookmark[] => {
     const lines = csvText.split('\n');
     const result: Bookmark[] = [];
+    
+    // Pass 1: Build Map of all items (Folders and URLs)
+    const itemsMap = new Map<string, { id: string, parentId: string, name: string, type: string }>();
+    const rawItems: any[] = [];
+
     for (let i = 1; i < lines.length; i++) {
       const line = lines[i].trim();
       if (!line) continue;
       const cols = line.split(';');
+      // id;parent_id;original_id;name;url;type;group_key;add_date
+      const id = cols[0];
+      const parentId = cols[1];
       const name = cols[3];
       const url = cols[4];
+      const type = cols[5];
       const dateStr = cols[7];
-      if (url && dateStr) {
-        const timestamp = parseInt(dateStr, 10) * 1000;
-        const b = createBookmarkObj(name, url, timestamp);
+
+      const item = { id, parentId, name, url, type, dateStr };
+      itemsMap.set(id, item);
+      rawItems.push(item);
+    }
+
+    // Pass 2: Process URLs and resolve paths
+    for (const item of rawItems) {
+      if (item.url && item.dateStr) { // It's a bookmark
+        const path: string[] = [];
+        let currentParentId = item.parentId;
+        
+        // Walk up the tree
+        // Limit depth to avoid infinite loops if cycle exists
+        let depth = 0;
+        while (currentParentId && itemsMap.has(currentParentId) && depth < 20) {
+          const parent = itemsMap.get(currentParentId);
+          if (parent) {
+             path.unshift(parent.name);
+             currentParentId = parent.parentId;
+          }
+          depth++;
+        }
+
+        const timestamp = parseInt(item.dateStr, 10) * 1000;
+        const b = createBookmarkObj(item.name, item.url, timestamp, path);
         if (b) result.push(b);
       }
     }
@@ -389,18 +435,59 @@ export default function TimelineApp() {
   const parseHTML = (htmlText: string): Bookmark[] => {
     const parser = new DOMParser();
     const doc = parser.parseFromString(htmlText, 'text/html');
-    const links = Array.from(doc.querySelectorAll('a'));
     const result: Bookmark[] = [];
-    links.forEach(link => {
-      const url = link.getAttribute('href');
-      const addDate = link.getAttribute('add_date');
-      const name = link.textContent || 'Без названия';
-      if (url && addDate) {
-        const timestamp = parseInt(addDate, 10) * 1000;
-        const b = createBookmarkObj(name, url, timestamp);
-        if (b) result.push(b);
+
+    const traverse = (element: Element, currentPath: string[]) => {
+      const children = Array.from(element.children);
+      
+      for (const child of children) {
+        if (child.tagName === 'DT') {
+          const h3 = child.querySelector('h3');
+          const dl = child.querySelector('dl');
+          const a = child.querySelector('a');
+
+          if (h3) {
+            const folderName = h3.textContent || 'Untitled';
+            // Recursively process the DL sibling or child
+            // Common pattern: DT contains H3, then DL is sibling of H3 (inside DT) or sibling of DT
+            if (dl) {
+              traverse(dl, [...currentPath, folderName]);
+            } else {
+               // Sometimes DL is the next sibling of DT? 
+               // Standard Netscape: <DT><H3>...</H3><DL>...</DL>
+               // But DOMParser might parse it as DT contains H3, and DL is sibling?
+               // Let's check next sibling of child (DT)
+               const nextSibling = child.nextElementSibling;
+               if (nextSibling && nextSibling.tagName === 'DL') {
+                  traverse(nextSibling, [...currentPath, folderName]);
+               }
+            }
+          } else if (a) {
+             const url = a.getAttribute('href');
+             const addDate = a.getAttribute('add_date');
+             const name = a.textContent || 'Untitled';
+             
+             if (url && addDate) {
+               const timestamp = parseInt(addDate, 10) * 1000;
+               const b = createBookmarkObj(name, url, timestamp, currentPath);
+               if (b) result.push(b);
+             }
+          }
+        } else if (child.tagName === 'DL') {
+           // Direct DL child (e.g. root DL)
+           traverse(child, currentPath);
+        }
       }
-    });
+    };
+
+    const mainDL = doc.querySelector('dl');
+    if (mainDL) {
+      traverse(mainDL, []);
+    } else {
+      // Fallback: traverse body
+      traverse(doc.body, []);
+    }
+    
     return result;
   };
 
@@ -467,6 +554,7 @@ export default function TimelineApp() {
     const weekDaysMap = new Array(7).fill(0);
     const hostsMap: Record<string, number> = {};
     const tldMap: Record<string, number> = {};
+    const foldersMap: Record<string, number> = {};
 
     filteredBookmarks.forEach(b => {
       yearsMap[b.year] = (yearsMap[b.year] || 0) + 1;
@@ -474,6 +562,9 @@ export default function TimelineApp() {
       weekDaysMap[b.dayOfWeek]++;
       hostsMap[b.host] = (hostsMap[b.host] || 0) + 1;
       tldMap[b.tld] = (tldMap[b.tld] || 0) + 1;
+      
+      const folderKey = b.path.length ? b.path[b.path.length - 1] : 'Корневая папка';
+      foldersMap[folderKey] = (foldersMap[folderKey] || 0) + 1;
     });
 
     const yearsLabels = Object.keys(yearsMap).sort();
@@ -483,6 +574,7 @@ export default function TimelineApp() {
     const topHosts = allSortedHosts.slice(0, 15); // Top 15 hosts for chart
     
     const sortedTLDs = Object.entries(tldMap).sort((a, b) => b[1] - a[1]).slice(0, 10);
+    const topFolders = Object.entries(foldersMap).sort((a, b) => b[1] - a[1]).slice(0, 15);
     
     // Weekdays: Shift to Mon-Sun
     const weekDaysLabels = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
@@ -495,8 +587,9 @@ export default function TimelineApp() {
       hours: { labels: Array.from({length: 24}, (_, i) => `${i}:00`), data: hoursMap },
       weekDays: { labels: weekDaysLabels, data: weekDaysValues },
       hosts: { labels: topHosts.map(h => h[0]), data: topHosts.map(h => h[1]) },
-      allHosts: allSortedHosts, // Added this for Modal
+      allHosts: allSortedHosts, 
       tlds: { labels: sortedTLDs.map(t => t[0]), data: sortedTLDs.map(t => t[1]) },
+      folders: { labels: topFolders.map(f => f[0]), data: topFolders.map(f => f[1]) },
       total: filteredBookmarks.length,
       firstDate: filteredBookmarks.length ? new Date(Math.min(...filteredBookmarks.map(b => b.timestamp))) : null,
       lastDate: filteredBookmarks.length ? new Date(Math.max(...filteredBookmarks.map(b => b.timestamp))) : null
@@ -577,6 +670,20 @@ export default function TimelineApp() {
     responsive: true,
     maintainAspectRatio: false,
     onClick: handleHostClick,
+    plugins: {
+      legend: { display: false },
+      tooltip: { backgroundColor: '#1e293b' }
+    },
+    scales: {
+      x: { grid: { display: true, color: '#f1f5f9' }, border: { display: false } },
+      y: { grid: { display: false }, border: { display: false } }
+    }
+  };
+
+  const foldersChartOptions = {
+    indexAxis: 'y' as const,
+    responsive: true,
+    maintainAspectRatio: false,
     plugins: {
       legend: { display: false },
       tooltip: { backgroundColor: '#1e293b' }
@@ -722,6 +829,28 @@ export default function TimelineApp() {
 
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
               
+              {/* Chart: Top Folders (New) */}
+              <div className="bg-white p-6 rounded-2xl border border-slate-100 shadow-sm lg:col-span-1">
+                <h3 className="text-lg font-bold text-slate-800 mb-4 flex items-center gap-2">
+                  <Folder className="w-5 h-5 text-blue-500" /> Топ Папок
+                </h3>
+                <div className="h-[400px]">
+                  <Bar 
+                    data={{
+                      labels: analytics.folders.labels,
+                      datasets: [{
+                        label: 'Закладок',
+                        data: analytics.folders.data,
+                        backgroundColor: '#3b82f6',
+                        borderRadius: 4,
+                        barThickness: 16
+                      }]
+                    }}
+                    options={foldersChartOptions}
+                  />
+                </div>
+              </div>
+
               {/* Chart: Top Hosts (Horizontal Bar) */}
               <div className="bg-white p-6 rounded-2xl border border-slate-100 shadow-sm lg:col-span-1">
                 <div className="flex justify-between items-start mb-4">
